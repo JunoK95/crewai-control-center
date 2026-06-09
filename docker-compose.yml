@@ -1,0 +1,46 @@
+# Dev stack: hot-reload backend + Vite HMR frontend + Ollama.
+# Portable across macOS / Linux / Windows (WSL2) — no GPU required.
+# For NVIDIA GPU acceleration add the override:
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up
+services:
+  backend:
+    build: ./backend
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+    volumes:
+      - ./backend:/app
+      - ./data:/data # SQLite persistence (bind mount → survives rebuilds)
+    env_file: .env
+    environment:
+      # Inside the compose network Ollama is reachable by service name.
+      OLLAMA_BASE_URL: http://ollama:11434
+      DATABASE_URL: sqlite:////data/crewai_platform.db
+    ports:
+      - "${BACKEND_PORT:-8000}:8000"
+    depends_on:
+      - ollama
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile.dev
+    command: npm run dev -- --host 0.0.0.0
+    volumes:
+      - ./frontend/src:/app/src # Vite HMR
+      - ./frontend/index.html:/app/index.html
+    environment:
+      # Vite proxies /api and /ws to the backend service.
+      VITE_BACKEND_URL: http://backend:8000
+    ports:
+      - "${FRONTEND_PORT:-5173}:5173"
+    depends_on:
+      - backend
+
+  ollama:
+    image: ollama/ollama
+    volumes:
+      - ollama_models:/root/.ollama # persist pulled models across restarts
+    ports:
+      - "11434:11434"
+
+volumes:
+  ollama_models:

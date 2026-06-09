@@ -1,0 +1,21 @@
+# Python
+backend/.venv/
+__pycache__/
+*.pyc
+
+# Node
+frontend/node_modules/
+frontend/dist/
+
+# Env & secrets
+.env
+certs/
+
+# Database / data
+data/
+*.db
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,38 @@
+# Production stack: nginx serves the built React app and reverse-proxies the
+# backend; backend runs without source mounts; Ollama persists models.
+services:
+  backend:
+    build: ./backend
+    restart: always
+    env_file: .env
+    environment:
+      OLLAMA_BASE_URL: http://ollama:11434
+      DATABASE_URL: sqlite:////data/crewai_platform.db
+    volumes:
+      - ./data:/data # SQLite persistence
+    depends_on:
+      - ollama
+    expose:
+      - "8000"
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    restart: always
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./certs:/etc/nginx/certs:ro # optional TLS material
+    depends_on:
+      - backend
+
+  ollama:
+    image: ollama/ollama
+    restart: always
+    volumes:
+      - ollama_models:/root/.ollama
+
+volumes:
+  ollama_models:
