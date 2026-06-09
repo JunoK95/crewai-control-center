@@ -141,35 +141,52 @@ def _data_for_targets(data_nodes: list[dict], edges: list[dict]) -> dict[str, li
     return out
 
 
+_WEB_SEARCH_ALIASES = {"web_search", "web", "search", "serper", "duckduckgo", "ddg"}
+
+
 def _build_tools(names: list[str]) -> list[Any]:
-    """Map tool-name strings to CrewAI tool instances via the optional
-    ``crewai_tools`` package. Unknown names or a missing package yield no tools
-    (the agent simply runs without them)."""
+    """Map tool-name strings to CrewAI tool instances.
+
+    ``web_search`` is a built-in, key-free tool (DuckDuckGo, Serper if a key is
+    set). Other names resolve via the optional ``crewai_tools`` package. Unknown
+    names yield no tool (the agent simply runs without it)."""
     names = [n.strip().lower() for n in (names or []) if n and n.strip()]
     if not names:
         return []
-    try:
-        import crewai_tools as ct
-    except Exception:  # noqa: BLE001 — optional dependency
-        return []
 
-    registry = {
-        "web_search": getattr(ct, "SerperDevTool", None),
-        "serper": getattr(ct, "SerperDevTool", None),
-        "scrape": getattr(ct, "ScrapeWebsiteTool", None),
-        "website": getattr(ct, "ScrapeWebsiteTool", None),
-        "file_read": getattr(ct, "FileReadTool", None),
-        "directory_read": getattr(ct, "DirectoryReadTool", None),
-        "csv_search": getattr(ct, "CSVSearchTool", None),
-    }
     tools: list[Any] = []
+    remaining: list[str] = []
+    added_web = False
     for n in names:
-        cls = registry.get(n)
-        if cls is not None:
-            try:
-                tools.append(cls())
-            except Exception:  # noqa: BLE001 — tool may need a key/config
-                pass
+        if n in _WEB_SEARCH_ALIASES:
+            if not added_web:
+                from agent_tools import web_search  # built-in, no extra deps
+
+                tools.append(web_search)
+                added_web = True
+        else:
+            remaining.append(n)
+
+    if remaining:
+        try:
+            import crewai_tools as ct
+
+            registry = {
+                "scrape": getattr(ct, "ScrapeWebsiteTool", None),
+                "website": getattr(ct, "ScrapeWebsiteTool", None),
+                "file_read": getattr(ct, "FileReadTool", None),
+                "directory_read": getattr(ct, "DirectoryReadTool", None),
+                "csv_search": getattr(ct, "CSVSearchTool", None),
+            }
+            for n in remaining:
+                cls = registry.get(n)
+                if cls is not None:
+                    try:
+                        tools.append(cls())
+                    except Exception:  # noqa: BLE001 — tool may need a key/config
+                        pass
+        except Exception:  # noqa: BLE001 — crewai_tools is optional
+            pass
     return tools
 
 
@@ -250,35 +267,84 @@ def _run_crew_sync(
             )
         )
 
-    # Build one task per participating agent, ordered by the agent->agent
-    # dependency edges so upstream agents run first. Each downstream task's
-    # `context` is wired to its upstream tasks, so e.g. the writer actually
-    # waits for and consumes the researcher's output instead of finishing first.
-    agent_ids = list(agents.keys())
-    ordered_ids = _order_agents(agent_ids, edges)
-    upstream = _direct_upstream(agent_ids, edges)
+    # ------------------------------------------------------------------ #
+    # Task-centric build. Every task node becomes a CrewAI Task assigned to
+    # its connected agent, so a single agent may own several tasks. Ordering
+    # and data flow (incl. forks/joins) come from task->task edges; legacy
+    # agent->agent edges expand to dependencies between those agents' tasks.
+    # ------------------------------------------------------------------ #
+    units: list[dict[str, Any]] = []
+    agent_units: dict[str, list[str]] = {aid: [] for aid in agents}
 
-    # A task node attached to an agent supplies that agent's task spec; agents
-    # with no attached task node fall back to their goal.
-    task_data_by_agent: dict[str, dict[str, Any]] = {}
-    task_node_by_agent: dict[str, str] = {}
+    # One unit per task node...
     for tnode in task_nodes:
         aid = _task_agent_id(tnode["id"], edges, agents)
-        if aid and aid not in task_data_by_agent:
-            task_data_by_agent[aid] = tnode.get("data", {}) or {}
-            task_node_by_agent[aid] = tnode["id"]
+        if aid not in agents:
+            aid = next(iter(agents))
+        td = tnode.get("data", {}) or {}
+        uid = tnode["id"]
+        units.append(
+            {
+                "uid": uid,
+                "agent_id": aid,
+                "node_id": uid,
+                "label": td.get("label") or meta[aid]["role"],
+                "description": td.get("description") or meta[aid]["goal"],
+                "expected": td.get("expectedOutput") or "A thorough, complete result.",
+            }
+        )
+        agent_units[aid].append(uid)
 
-    tasks: list[Any] = []
-    task_by_agent: dict[str, Any] = {}
-    for aid in ordered_ids:
-        a = meta[aid]
-        td = task_data_by_agent.get(aid, {})
-        description = td.get("description") or a["goal"]
-        expected = td.get("expectedOutput") or "A thorough result fulfilling the agent's goal."
+    # ...plus a synthesized unit for any agent with no task node of its own.
+    for aid in agents:
+        if not agent_units[aid]:
+            a = meta[aid]
+            uid = f"__synth__{aid}"
+            units.append(
+                {
+                    "uid": uid,
+                    "agent_id": aid,
+                    "node_id": "",
+                    "label": a["role"],
+                    "description": a["goal"],
+                    "expected": "A thorough result fulfilling the agent's goal.",
+                }
+            )
+            agent_units[aid].append(uid)
 
-        # Inject reference data attached to this agent and/or its task node.
-        refs = list(data_by_target.get(aid, []))
-        refs += list(data_by_target.get(task_node_by_agent.get(aid, ""), []))
+    unit_by_id = {u["uid"]: u for u in units}
+    unit_ids = [u["uid"] for u in units]
+    task_node_ids = {u["node_id"] for u in units if u["node_id"]}
+
+    # Dependency graph among task units (deps[uid] = set of prerequisite uids).
+    deps: dict[str, set[str]] = {uid: set() for uid in unit_ids}
+    for e in edges:
+        s, t = e.get("source"), e.get("target")
+        if s in task_node_ids and t in task_node_ids and s != t:
+            deps[t].add(s)  # explicit task -> task dependency (forks/joins)
+        elif s in agents and t in agents:
+            for su in agent_units.get(s, []):  # legacy agent -> agent edge
+                for tu in agent_units.get(t, []):
+                    if su != tu:
+                        deps[tu].add(su)
+
+    ordered = _toposort(unit_ids, deps)
+
+    # Build the CrewAI Tasks in dependency order, wiring context + reference data.
+    tasks: list[tuple[Any, str, str, str]] = []  # (task, agent_id, label, node_id)
+    task_by_uid: dict[str, Any] = {}
+    for uid in ordered:
+        u = unit_by_id[uid]
+        description = u["description"]
+
+        # Inject reference data attached to this task node and/or its agent.
+        refs: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for key in (u["agent_id"], u["node_id"]):
+            for label, content in data_by_target.get(key, []):
+                if (label, content) not in seen:
+                    seen.add((label, content))
+                    refs.append((label, content))
         if refs:
             block = "\n\n".join(f"### Reference: {label}\n{content}" for label, content in refs)
             description = (
@@ -286,31 +352,24 @@ def _run_crew_sync(
                 f"Use the following reference material to complete the task:\n\n{block}"
             )
 
-        ctx = [task_by_agent[u] for u in upstream.get(aid, []) if u in task_by_agent]
+        ctx = [task_by_uid[d] for d in deps[uid] if d in task_by_uid]
         task_kwargs: dict[str, Any] = {
             "description": description,
-            "expected_output": expected,
-            "agent": agents[aid],
+            "expected_output": u["expected"],
+            "agent": agents[u["agent_id"]],
         }
         if ctx:
             task_kwargs["context"] = ctx
         t = Task(**task_kwargs)
-        task_by_agent[aid] = t
-        tasks.append((t, aid, td.get("label") or a["role"]))
+        task_by_uid[uid] = t
+        tasks.append((t, u["agent_id"], u["label"], u["node_id"]))
 
-    for _, agent_id, label in tasks:
-        emit(
-            _event(
-                "task_start",
-                agent_id=agent_id,
-                content=label,
-                task_node_id=task_node_by_agent.get(agent_id, ""),
-            )
-        )
+    for _, agent_id, label, node_id in tasks:
+        emit(_event("task_start", agent_id=agent_id, content=label, task_node_id=node_id))
 
     crew = Crew(
         agents=list(agents.values()),
-        tasks=[t for t, _, _ in tasks],
+        tasks=[t for t, _, _, _ in tasks],
         process=Process.sequential,
         verbose=True,
     )
@@ -336,15 +395,8 @@ def _run_crew_sync(
         for v in token_usage.values():
             v["tokens"] = per
 
-    for _, agent_id, label in tasks:
-        emit(
-            _event(
-                "task_complete",
-                agent_id=agent_id,
-                content=label,
-                task_node_id=task_node_by_agent.get(agent_id, ""),
-            )
-        )
+    for _, agent_id, label, node_id in tasks:
+        emit(_event("task_complete", agent_id=agent_id, content=label, task_node_id=node_id))
 
     final = str(getattr(result, "raw", result))
     return {
@@ -365,41 +417,28 @@ def _task_agent_id(task_id: str, edges: list[dict], agents: dict[str, Any]) -> s
     return next(iter(agents), "")
 
 
-def _order_agents(agent_ids: list[str], edges: list[dict]) -> list[str]:
-    """Topologically order agents by their agent->agent edges (Kahn's algorithm).
-    Falls back to insertion order if the edges contain a cycle."""
+def _toposort(ids: list[str], deps: dict[str, set[str]]) -> list[str]:
+    """Order ids so each comes after its prerequisites (``deps[id]`` = prereqs),
+    using Kahn's algorithm. Falls back to the input order if there's a cycle."""
     from collections import deque
 
-    aset = set(agent_ids)
-    adj: dict[str, set[str]] = {a: set() for a in agent_ids}
-    indeg: dict[str, int] = {a: 0 for a in agent_ids}
-    for e in edges:
-        s, t = e.get("source"), e.get("target")
-        if s in aset and t in aset and t not in adj[s]:
-            adj[s].add(t)
-            indeg[t] += 1
+    indeg = {i: len(deps.get(i, set())) for i in ids}
+    adj: dict[str, list[str]] = {i: [] for i in ids}
+    for i in ids:
+        for p in deps.get(i, set()):
+            if p in adj:
+                adj[p].append(i)
 
-    q = deque([a for a in agent_ids if indeg[a] == 0])
-    order: list[str] = []
+    q = deque([i for i in ids if indeg[i] == 0])
+    out: list[str] = []
     while q:
         n = q.popleft()
-        order.append(n)
+        out.append(n)
         for m in adj[n]:
             indeg[m] -= 1
             if indeg[m] == 0:
                 q.append(m)
-    return order if len(order) == len(agent_ids) else agent_ids
-
-
-def _direct_upstream(agent_ids: list[str], edges: list[dict]) -> dict[str, list[str]]:
-    """Map each agent to its direct upstream (prerequisite) agents."""
-    aset = set(agent_ids)
-    up: dict[str, list[str]] = {a: [] for a in agent_ids}
-    for e in edges:
-        s, t = e.get("source"), e.get("target")
-        if s in aset and t in aset and s not in up[t]:
-            up[t].append(s)
-    return up
+    return out if len(out) == len(ids) else ids
 
 
 def _stringify_step(step: Any) -> str:

@@ -133,6 +133,7 @@ interface CrewState {
 
   setCrewMeta: (meta: { crewName?: string; description?: string }) => void;
   loadGraph: (graph: CrewGraph, name: string, description: string) => void;
+  resetCrew: () => void;
   exportGraph: () => CrewGraph;
 }
 
@@ -287,6 +288,16 @@ export const useCrewStore = create<CrewState>((set, get) => ({
       inputs: graph.inputs ?? [],
       crewName: name,
       description,
+      selectedNodeId: null,
+    }),
+  resetCrew: () =>
+    set({
+      crewId: undefined,
+      crewName: "Untitled Crew",
+      description: "",
+      nodes: [],
+      edges: [],
+      inputs: [],
       selectedNodeId: null,
     }),
   exportGraph: () => ({

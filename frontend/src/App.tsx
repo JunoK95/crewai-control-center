@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Canvas } from "./components/Canvas";
 import { AddAgentMenu } from "./components/AddAgentMenu";
+import { CrewSidebar } from "./components/CrewSidebar";
 import { InputsPanel } from "./components/InputsPanel";
 import { Inspector } from "./components/Inspector";
 import { ExecutionPanel } from "./components/ExecutionPanel";
@@ -11,6 +12,7 @@ import { Toasts } from "./components/Toasts";
 import { api } from "./lib/api";
 import { useCrewStore } from "./store/crewStore";
 import { useRunStore } from "./store/runStore";
+import { useSavedCrews } from "./store/savedCrewsStore";
 import { toast } from "./store/toastStore";
 
 type View = "builder" | "history" | "settings";
@@ -49,6 +51,7 @@ export default function App() {
     try {
       const saved = await api.saveCrew(crew.crewName, crew.description, crew.exportGraph());
       crew.loadGraph(saved.graph, saved.name, saved.description);
+      await useSavedCrews.getState().refresh(); // keep the sidebar list in sync
       toast.success("Crew saved");
     } catch (e) {
       toast.error(`Save failed: ${e}`);
@@ -182,18 +185,21 @@ export default function App() {
 
           {/* Main split layout */}
           <div className="flex-1 flex overflow-hidden">
-            <div style={{ width: `${splitX * 100}%` }} className="relative">
-              <Canvas />
-            </div>
-            <div
-              onMouseDown={onDragStart}
-              className="w-1 cursor-col-resize bg-slate-200 dark:bg-slate-800 hover:bg-blue-500 transition-colors"
-            />
-            <div style={{ width: `${(1 - splitX) * 100 - 18}%` }} className="min-w-[280px]">
-              <ExecutionPanel />
-            </div>
-            <div className="w-[300px] border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
-              <Inspector />
+            <CrewSidebar />
+            <div className="flex-1 flex overflow-hidden">
+              <div style={{ width: `${splitX * 100}%` }} className="relative">
+                <Canvas />
+              </div>
+              <div
+                onMouseDown={onDragStart}
+                className="w-1 cursor-col-resize bg-slate-200 dark:bg-slate-800 hover:bg-blue-500 transition-colors"
+              />
+              <div style={{ width: `${(1 - splitX) * 100 - 18}%` }} className="min-w-[280px]">
+                <ExecutionPanel />
+              </div>
+              <div className="w-[300px] border-l border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+                <Inspector />
+              </div>
             </div>
           </div>
         </>

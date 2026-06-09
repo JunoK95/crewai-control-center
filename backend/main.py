@@ -72,14 +72,19 @@ async def health(db: Session = Depends(get_db)) -> dict:
 
 @app.post("/api/crews", response_model=CrewOut)
 def create_or_update_crew(payload: CrewIn, db: Session = Depends(get_db)) -> dict:
-    crew_id = payload.graph.get("id") if isinstance(payload.graph, dict) else None
+    graph = dict(payload.graph) if isinstance(payload.graph, dict) else {}
+    crew_id = graph.get("id")
     crew = db.get(Crew, crew_id) if crew_id else None
     if crew is None:
         crew = Crew()
         db.add(crew)
+        db.flush()  # assign the generated id before embedding it in the graph
+    # Embed the crew id in the stored graph so re-saving updates in place
+    # (and the exported JSON round-trips its identity).
+    graph["id"] = crew.id
     crew.name = payload.name
     crew.description = payload.description
-    crew.graph = json.dumps(payload.graph)
+    crew.graph = json.dumps(graph)
     db.commit()
     db.refresh(crew)
     return crew.to_dict()
